@@ -142,7 +142,10 @@ static NSString *const kTLSegmentedUnavailableError =
     NSString *clientDescription = @"TrollLEDs application";
     if ([BWFigCaptureDeviceVendorClass
             respondsToSelector:@selector
-            (copyDefaultVideoDeviceWithStealingBehavior:forPID:clientIDOut:withDeviceAvailabilityChangedHandler:)]) {
+            (copyDefaultVideoDeviceWithStealingBehavior:forPID:clientIDOut:withDeviceAvailabilityChangedHandler:)] &&
+        ([BWFigCaptureDeviceVendorClass
+             respondsToSelector:@selector(copyStreamForFlashlightWithPosition:deviceType:forDevice:)] ||
+         [BWFigCaptureDeviceVendorClass respondsToSelector:@selector(copyStreamWithPosition:deviceType:forDevice:)])) {
         deviceRef = [BWFigCaptureDeviceVendorClass copyDefaultVideoDeviceWithStealingBehavior:1
                                                                                        forPID:pid
                                                                                   clientIDOut:&client
@@ -157,16 +160,18 @@ static NSString *const kTLSegmentedUnavailableError =
             streamRef = [BWFigCaptureDeviceVendorClass copyStreamForFlashlightWithPosition:1
                                                                                 deviceType:2
                                                                                  forDevice:deviceRef];
-        else
+        else if ([BWFigCaptureDeviceVendorClass
+                     respondsToSelector:@selector(copyStreamWithPosition:deviceType:forDevice:)])
             streamRef = [BWFigCaptureDeviceVendorClass copyStreamWithPosition:1 deviceType:2 forDevice:deviceRef];
+        else {
+            _currentError = @"This iOS version does not expose a compatible flashlight stream API.";
+            [self releaseStream];
+            return NO;
+        }
 
         if (!streamRef) {
             _currentError = @"Failed to create flashlight stream. Your device may not have controllable LEDs.";
-            // Clean up deviceRef before returning
-            if (deviceRef) {
-                CFRelease(deviceRef);
-                deviceRef = NULL;
-            }
+            [self releaseStream];
             return NO;
         }
     } else {
@@ -219,8 +224,13 @@ static NSString *const kTLSegmentedUnavailableError =
             }
 
             SEL selector = @selector(copyStreamForFlashlightWithPosition:deviceType:forDevice:);
-            NSInvocation *inv =
-                [NSInvocation invocationWithMethodSignature:[vendor methodSignatureForSelector:selector]];
+            NSMethodSignature *signature = [vendor methodSignatureForSelector:selector];
+            if (![vendor respondsToSelector:selector] || !signature) {
+                _currentError = @"This iOS version does not expose a compatible flashlight stream API.";
+                [self releaseStream];
+                return NO;
+            }
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:signature];
             inv.selector = selector;
             inv.target = vendor;
             int position = 1;
@@ -233,10 +243,7 @@ static NSString *const kTLSegmentedUnavailableError =
 
             if (!streamRef) {
                 _currentError = @"Failed to create flashlight stream. Your device may not support LED control.";
-                if (deviceRef) {
-                    CFRelease(deviceRef);
-                    deviceRef = NULL;
-                }
+                [self releaseStream];
                 return NO;
             }
         } else {
@@ -284,9 +291,26 @@ static NSString *const kTLSegmentedUnavailableError =
             return NO;
         }
     } else if (device) {
-        stream = [vendor copyStreamForFlashlightWithPosition:1 deviceType:2 forDevice:device];
+        int streamError = 0;
+        if ([vendor respondsToSelector:@selector(copyStreamFromDevice:position:deviceType:deviceClientPriority:allowsStreamControlLoss:error:)])
+            stream = [vendor copyStreamFromDevice:device
+                                         position:1
+                                       deviceType:2
+                             deviceClientPriority:1
+                          allowsStreamControlLoss:NO
+                                            error:&streamError];
+        else if ([vendor respondsToSelector:@selector(copyStreamForFlashlightWithPosition:deviceType:forDevice:)])
+            stream = [vendor copyStreamForFlashlightWithPosition:1 deviceType:2 forDevice:device];
+        else {
+            _currentError = @"This iOS version does not expose a compatible flashlight stream API.";
+            [self releaseStream];
+            return NO;
+        }
         if (!stream) {
-            _currentError = @"Failed to create flashlight stream. Your device may not support LED control.";
+            _currentError =
+                streamError != 0
+                    ? [NSString stringWithFormat:@"Failed to create flashlight stream (error code: %d).", streamError]
+                    : @"Failed to create flashlight stream. Your device may not support LED control.";
             [self releaseStream];
             return NO;
         }
@@ -312,10 +336,10 @@ static NSString *const kTLSegmentedUnavailableError =
  * Safely releases Core Foundation objects with NULL checks.
  */
 - (void)releaseStream {
-    // Only attempt to take back the device if it was successfully initialized
-    if (initialized) {
+    if (device || deviceRef) {
         @try {
-            if ([vendor respondsToSelector:@selector(takeBackDevice:forClient:informClientWhenDeviceAvailableAgain:)])
+            if (device &&
+                [vendor respondsToSelector:@selector(takeBackDevice:forClient:informClientWhenDeviceAvailableAgain:)])
                 [vendor takeBackDevice:device forClient:client informClientWhenDeviceAvailableAgain:NO];
             else if ([vendor respondsToSelector:@selector(takeBackFlashlightDevice:forPID:)] && deviceRef)
                 [vendor takeBackFlashlightDevice:deviceRef forPID:pid];

@@ -2,6 +2,11 @@
 
 All notable changes to TrollLEDs will be documented in this file.
 
+## 1.13.1
+
+- Add support for iOS 18's updated flashlight stream API
+- Guard legacy camera selectors and release acquired devices when stream setup fails
+
 ## 1.13.0
 
 - Control adaptive True Tone flash on iPhone 14 and later as three groups (Center, Corners, Sides) via `TorchSegmentParameters`
