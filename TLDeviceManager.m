@@ -2,6 +2,9 @@
 #import "TLFlashCapability.h"
 #import "TLConstants.h"
 #import <dlfcn.h>
+#import <mach/mach.h>
+#import <mach/task_info.h>
+#import <string.h>
 
 /**
  * TLDeviceManager
@@ -175,7 +178,77 @@ static NSString *const kTLSegmentedUnavailableError =
             return NO;
         }
     } else {
-        if ([vendor respondsToSelector:@selector
+        SEL auditTokenRegistrationSelector =
+            NSSelectorFromString(@"registerClientWithAuditToken:clientDescription:clientPriority:"
+                                 @"canStealFromClientsWithSamePriority:deviceSharingWithOtherClientsAllowed:"
+                                 @"clientType:deviceAvailabilityChangedHandler:");
+        if ([vendor respondsToSelector:auditTokenRegistrationSelector]) {
+            audit_token_t auditToken;
+            mach_msg_type_number_t auditTokenCount = TASK_AUDIT_TOKEN_COUNT;
+            kern_return_t taskInfoStatus =
+                task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&auditToken, &auditTokenCount);
+            if (taskInfoStatus != KERN_SUCCESS) {
+                _currentError =
+                    [NSString stringWithFormat:@"Failed to obtain process audit token (error %d).", taskInfoStatus];
+                return NO;
+            }
+
+            NSMethodSignature *signature = [vendor methodSignatureForSelector:auditTokenRegistrationSelector];
+            if (!signature || signature.numberOfArguments != 9 || signature.methodReturnLength != sizeof(client)) {
+                _currentError = @"Unsupported audit-token camera client registration API.";
+                return NO;
+            }
+
+            const char *auditTokenType = [signature getArgumentTypeAtIndex:2];
+            if (!auditTokenType) {
+                _currentError = @"Unsupported audit-token argument in camera client registration API.";
+                return NO;
+            }
+            NSUInteger auditTokenArgumentSize = 0;
+            NSGetSizeAndAlignment(auditTokenType, &auditTokenArgumentSize, NULL);
+            const char *unqualifiedAuditTokenType = auditTokenType;
+            while (strchr("rnNoORV", *unqualifiedAuditTokenType))
+                unqualifiedAuditTokenType++;
+
+            NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:signature];
+            invocation.selector = auditTokenRegistrationSelector;
+            invocation.target = vendor;
+            if (auditTokenArgumentSize == sizeof(auditToken)) {
+                [invocation setArgument:&auditToken atIndex:2];
+            } else if (auditTokenArgumentSize == sizeof(&auditToken) && unqualifiedAuditTokenType[0] == '^') {
+                audit_token_t *auditTokenPointer = &auditToken;
+                [invocation setArgument:&auditTokenPointer atIndex:2];
+            } else {
+                _currentError = @"Unsupported audit-token argument in camera client registration API.";
+                return NO;
+            }
+
+            [invocation setArgument:&clientDescription atIndex:3];
+            int clientPriority = 1;
+            [invocation setArgument:&clientPriority atIndex:4];
+            BOOL canStealFromSamePriority = NO;
+            [invocation setArgument:&canStealFromSamePriority atIndex:5];
+            BOOL deviceSharingAllowed = YES;
+            [invocation setArgument:&deviceSharingAllowed atIndex:6];
+            int clientType = 1;
+            [invocation setArgument:&clientType atIndex:7];
+            id availabilityHandler = nil;
+            [invocation setArgument:&availabilityHandler atIndex:8];
+            [invocation invoke];
+            [invocation getReturnValue:&client];
+        } else if ([vendor respondsToSelector:@selector
+                    (registerClientWithPID:
+                         clientDescription:clientPriority:canStealFromClientsWithSamePriority
+                                          :deviceSharingWithOtherClientsAllowed:clientType
+                                          :deviceAvailabilityChangedHandler:)])
+            client = [vendor registerClientWithPID:pid
+                                   clientDescription:clientDescription
+                                      clientPriority:1
+                 canStealFromClientsWithSamePriority:NO
+                deviceSharingWithOtherClientsAllowed:YES
+                                         clientType:1
+                    deviceAvailabilityChangedHandler:NULL];
+        else if ([vendor respondsToSelector:@selector
                     (registerClientWithPID:
                          clientDescription:clientPriority:canStealFromClientsWithSamePriority
                                           :deviceSharingWithOtherClientsAllowed:deviceAvailabilityChangedHandler:)])
